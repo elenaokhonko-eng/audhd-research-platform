@@ -29,6 +29,7 @@ from platform_api.shared.events import new_event
 from platform_api.shared.http import ApiError
 
 __all__ = [
+    "DeletionNotRequested",
     "JoinClosed",
     "Member",
     "MemberRef",
@@ -60,6 +61,10 @@ class Unauthenticated(PermissionError):
 
 class JoinClosed(Exception):
     """A person with no member document tried to sign in while joining is switched off."""
+
+
+class DeletionNotRequested(ValueError):
+    """`delete_member` was called for a member who has not asked to be deleted."""
 
 
 def _owner_of(contact_id: str, now: datetime) -> str | None:
@@ -306,15 +311,16 @@ def _merged(uid: str, change: MemberChange) -> Member:
     return member
 
 
-def request_deletion(uid: str, now: datetime) -> None:
-    """Mark the member for deletion and end every session they hold. They cannot sign in again.
-
-    `deletion_requested_at` keeps the time of the first request.
-    """
+def _mark_for_deletion(uid: str, now: datetime) -> bool:
+    """Set the status. True when this call changed it; LookupError for an unknown uid."""
+    changed = False
 
     def delete(held: Member | None) -> Member | None:
+        nonlocal changed
         if held is None:
             return None
+        # Set on every run: the store may run the change again, and the last run is written.
+        changed = held.status != "deletion_requested"
         return held.model_copy(
             update={
                 "status": "deletion_requested",
@@ -323,6 +329,15 @@ def request_deletion(uid: str, now: datetime) -> None:
         )
 
     _merged(uid, delete)
+    return changed
+
+
+def request_deletion(uid: str, now: datetime) -> None:
+    """Mark the member for deletion and end every session they hold. They cannot sign in again.
+
+    `deletion_requested_at` keeps the time of the first request.
+    """
+    _mark_for_deletion(uid, now)
     end_sessions(uid)
 
 
@@ -332,21 +347,22 @@ def request_deletion_by_owner(uid: str, actor: str, now: datetime) -> None:
 
     LookupError for an unknown uid. For a member who has asked already, by either way, the
     first time is kept and no entry is written; their sessions are ended again.
+
+    The entry is written before the sessions are ended: if ending them fails, a retry finds
+    the member marked and would write no entry, so it has to be there already.
     """
-    asked = _member(uid).status == "deletion_requested"
-    request_deletion(uid, now)
-    if asked:
-        return
-    entitlements.write_audit(
-        entitlements.AuditEntry(
-            at=now,
-            actor=actor,
-            action="member.deletion_requested",
-            subject=uid,
-            reason=None,
-            evidence={},
+    if _mark_for_deletion(uid, now):
+        entitlements.write_audit(
+            entitlements.AuditEntry(
+                at=now,
+                actor=actor,
+                action="member.deletion_requested",
+                subject=uid,
+                reason=None,
+                evidence={},
+            )
         )
-    )
+    end_sessions(uid)
 
 
 def pending_deletions() -> list[MemberRef]:
@@ -365,9 +381,9 @@ def delete_member(uid: str, actor: str, now: datetime) -> None:
     In this order: each contact the member owns, with its entitlements (`forget_contact`, one
     `contact.forgotten` entry each); the member's support requests; the sign-in account at the
     provider; the member record, last. A contact another uid owns, or no one owns, is never
-    touched, even when the member names it. ValueError when the member exists and did not
-    ask. An absent member means the deletion is complete: nothing is done. Audit entries and
-    records that name the member by id stay, to expire.
+    touched, even when the member names it. DeletionNotRequested (a ValueError) when the
+    member exists and did not ask. An absent member means the deletion is complete: nothing
+    is done. Audit entries and records that name the member by id stay, to expire.
 
     The plan lists the provider step last. By the coordinator's ruling on Task 10 the member
     record goes last instead: in status `deletion_requested` it is the handle for a retry. If
@@ -379,7 +395,7 @@ def delete_member(uid: str, actor: str, now: datetime) -> None:
     if member is None:
         return  # deleted already
     if member.status != "deletion_requested":
-        raise ValueError("this member has not asked to be deleted")
+        raise DeletionNotRequested("this member has not asked to be deleted")
     for contact_id in entitlements.contact_ids_for_member(uid):
         entitlements.forget_contact(contact_id, actor, now)
     runtime.members.delete_support_requests(uid)

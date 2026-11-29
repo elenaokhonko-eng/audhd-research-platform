@@ -14,7 +14,7 @@ from platform_api.entitlements.models import (
     Entitlement,
     entitlement_id,
 )
-from platform_api.entitlements.store import EntitlementStore
+from platform_api.entitlements.store import ContactOwned, EntitlementStore
 
 NOW = datetime(2026, 11, 20, tzinfo=UTC)
 
@@ -227,3 +227,38 @@ def check_forget_contact_removes_the_contact_and_its_records_only(store: Entitle
     assert store.forget_contact("c1", forgotten("c1")) is None
     assert store.forget_contact("c9", forgotten("c9")) is None
     assert len(store.audit_for("c1")) == 1 and store.audit_for("c9") == []
+
+
+def check_a_forget_that_requires_no_owner_refuses_an_owned_contact(store: EntitlementStore) -> None:
+    def entry(removed: int) -> AuditEntry:
+        return AuditEntry(
+            at=NOW,
+            actor="owner:acc-1",
+            action="contact.forgotten",
+            subject="c1",
+            reason=None,
+            evidence={"entitlements_removed": str(removed)},
+        )
+
+    record = _ent("c1")
+    owned = _contact("c1", platform={"member_uid": "u-ana"})
+    store.put_contact(owned)
+    store.write("c1", [record], [])
+
+    with pytest.raises(ContactOwned) as err:
+        store.forget_contact("c1", entry, unowned_only=True)
+
+    assert "@" not in str(err.value) and "@" not in repr(err.value)
+    assert store.get_contact("c1") == owned
+    assert store.get_entitlement(record.entitlement_id) == record
+    assert store.audit_for("c1") == []
+    # A platform channel without a member_uid is no claim.
+    store.put_contact(_contact("c1", platform={"registered_at": NOW}))
+    assert store.forget_contact("c1", entry, unowned_only=True) == 1
+    assert store.get_contact("c1") is None
+    assert store.get_entitlement(record.entitlement_id) is None
+    assert len(store.audit_for("c1")) == 1
+    # Gone already, or never there: None. No platform channel and no records: 0.
+    assert store.forget_contact("c1", entry, unowned_only=True) is None
+    store.put_contact(_contact("c2"))
+    assert store.forget_contact("c2", entry, unowned_only=True) == 0

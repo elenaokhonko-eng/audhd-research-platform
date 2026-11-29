@@ -40,3 +40,11 @@ def test_in_memory_store_forgets_a_contact_and_only_its_records():
     )
 
     check_forget_contact_removes_the_contact_and_its_records_only(InMemoryStore())
+
+
+def test_in_memory_store_refuses_to_forget_an_owned_contact_when_it_must_be_unowned():
+    from tests.entitlements.store_conformance import (
+        check_a_forget_that_requires_no_owner_refuses_an_owned_contact,
+    )
+
+    check_a_forget_that_requires_no_owner_refuses_an_owned_contact(InMemoryStore())

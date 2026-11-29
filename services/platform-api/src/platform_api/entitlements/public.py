@@ -29,6 +29,7 @@ from platform_api.entitlements.models import (
 )
 from platform_api.entitlements.reconcile import Action, Guard, ReconcilePlan, ReconcileReport
 from platform_api.entitlements.runtime import get_runtime
+from platform_api.entitlements.store import ContactOwned
 from platform_api.shared import clock
 from platform_api.shared.events import contains_email, new_event
 
@@ -388,6 +389,11 @@ def forget_contact(contact_id: str, actor: str, now: datetime) -> None:
     contact that does not exist is left alone: nothing is written. Entries about the
     contact's records stay, to expire with the audit log. Publishes no event.
     """
+    _forget(contact_id, actor, now)
+
+
+def _forget(contact_id: str, actor: str, now: datetime, *, unowned_only: bool = False) -> bool:
+    """`forget_contact`; True when the store deleted the contact."""
     if contains_email(actor):
         raise ValueError("an actor is an id, never an address")
 
@@ -401,7 +407,8 @@ def forget_contact(contact_id: str, actor: str, now: datetime) -> None:
             evidence={"entitlements_removed": str(removed)},
         )
 
-    get_runtime().store.forget_contact(contact_id, entry)
+    removed = get_runtime().store.forget_contact(contact_id, entry, unowned_only=unowned_only)
+    return removed is not None
 
 
 class MemberExists(Exception):
@@ -411,17 +418,15 @@ class MemberExists(Exception):
 def forget_unowned_contact(email: str, actor: str, now: datetime) -> bool:
     """Forget the contact of an address, when no member owns it (`forget_contact`).
 
-    False when there is no contact. MemberExists, with nothing changed, when a member owns
-    it. The address is used for the contact id only.
+    True when a contact was deleted; False when there is none. MemberExists, with nothing
+    changed, when a member owns it: the store checks that in the step that deletes, so a
+    first sign-in cannot land in between. The address is used for the contact id only.
     """
     contact_id = contact_id_for(email)
-    contact = get_runtime().store.get_contact(contact_id)
-    if contact is None:
-        return False
-    if _platform_uid(contact) is not None:
-        raise MemberExists("a member owns this contact")
-    forget_contact(contact_id, actor, now)
-    return True
+    try:
+        return _forget(contact_id, actor, now, unowned_only=True)
+    except ContactOwned:
+        raise MemberExists("a member owns this contact") from None
 
 
 def list_campaigns() -> list[Campaign]:

@@ -979,6 +979,7 @@ def test_an_abort_at_the_read_on_every_round_is_a_runtime_error_after_four():
 
 def test_the_firestore_stores_pass_the_deletion_checks():
     from tests.entitlements.store_conformance import (
+        check_a_forget_that_requires_no_owner_refuses_an_owned_contact,
         check_forget_contact_removes_the_contact_and_its_records_only,
     )
     from tests.identity.store_conformance import (
@@ -987,6 +988,9 @@ def test_the_firestore_stores_pass_the_deletion_checks():
     )
 
     check_forget_contact_removes_the_contact_and_its_records_only(
+        FirestoreEntitlementStore(FakeFirestore())
+    )
+    check_a_forget_that_requires_no_owner_refuses_an_owned_contact(
         FirestoreEntitlementStore(FakeFirestore())
     )
     check_delete_removes_one_member_and_their_requests(FirestoreMemberStore(FakeFirestore()))

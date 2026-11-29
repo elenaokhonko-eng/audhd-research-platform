@@ -404,6 +404,27 @@ def test_a_provider_that_fails_once_answers_503_and_a_retry_finishes(admin, idn,
     ]
 
 
+def test_another_fault_of_a_delete_is_not_reported_as_not_asked(admin, idn, ent, caplog):
+    from platform_api.identity import public as identity
+    from tests.fixtures.people import T0
+
+    signed_in(admin, ent, "bo")
+    identity.request_deletion("u-bo", T0)
+
+    def broken(*args, **kwargs):
+        raise ValueError(f"bad document of {EMAIL['bo']}")
+
+    ent.store.forget_contact = broken
+    with caplog.at_level(logging.DEBUG):
+        r = admin.post("/v1/admin/members/u-bo/delete")
+
+    assert r.status_code == 500 and r.json()["error"]["code"] == "internal_error"
+    assert "has not asked" not in r.text
+    assert "@" not in r.text and "@" not in caplog.text
+    assert idn.members.get("u-bo") is not None
+    assert route_entries(ent, "u-bo") == [("owner:acc-1", "member.deleted", "500")]
+
+
 # A deletion asked for in writing (plan Task 10, added on 2026-11-23).
 
 

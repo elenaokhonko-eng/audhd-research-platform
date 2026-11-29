@@ -296,7 +296,7 @@ def delete_member(request: Request, uid: str, account: Owner) -> dict[str, Any]:
         raise ApiError(404, "not_found", "There is no such member.") from None
     try:
         identity.delete_member(uid, f"owner:{account}", clock.utcnow())
-    except ValueError:
+    except identity.DeletionNotRequested:
         raise _invalid("This member has not asked to be deleted.") from None
     except identity.ProviderError:
         # The member record stays (it is removed last), so running the delete again finishes.

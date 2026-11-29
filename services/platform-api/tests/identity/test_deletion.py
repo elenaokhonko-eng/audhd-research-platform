@@ -60,9 +60,9 @@ def test_the_same_address_signs_in_again_as_a_new_free_member(world, idn, ent):
 
 def test_a_member_who_did_not_ask_cannot_be_deleted(world, idn, ent):
     sign_in(world, "bo")
-    with pytest.raises(ValueError) as err:
+    with pytest.raises(identity.DeletionNotRequested) as err:
         identity.delete_member("u-bo", OWNER, T0)
-    assert "@" not in str(err.value)
+    assert isinstance(err.value, ValueError) and "@" not in str(err.value)
     assert idn.members.get("u-bo") is not None and ent.store.contact_ids_for_member("u-bo")
     assert idn.provider.deleted == []
 
@@ -284,3 +284,80 @@ def test_a_forgotten_contact_a_source_still_reports_is_created_again_with_no_mem
     assert view is not None and view.has_member is False and view.member_uid is None
     [again] = ent.store.entitlements_for_contacts([cid])
     assert again.member_uid is None and again.status == "active"
+
+
+def test_a_failed_session_end_keeps_the_audit_entry_and_a_retry_ends_sessions(world, idn, ent):
+    from datetime import timedelta
+
+    from platform_api.identity.provider import InvalidToken, ProviderError
+
+    cookie = sign_in(world, "bo").json()["session"]["cookie"]
+    real, calls = idn.provider.revoke_sessions, []
+
+    def fails_once(uid):
+        calls.append(uid)
+        if len(calls) == 1:
+            raise ProviderError("the sessions could not be ended")
+        real(uid)
+
+    idn.provider.revoke_sessions = fails_once
+    with pytest.raises(ProviderError):
+        identity.request_deletion_by_owner("u-bo", OWNER, T0)
+
+    [entry] = _requests_recorded(ent, "u-bo")
+    assert (entry.actor, entry.at) == (OWNER, T0)
+    assert idn.provider.verify_session_cookie(cookie) == "u-bo"  # not ended yet
+
+    identity.request_deletion_by_owner("u-bo", OWNER, T0 + timedelta(days=1))
+
+    assert calls == ["u-bo", "u-bo"]
+    with pytest.raises(InvalidToken):
+        idn.provider.verify_session_cookie(cookie)
+    assert _requests_recorded(ent, "u-bo") == [entry]
+    assert idn.members.get("u-bo").deletion_requested_at == T0
+
+
+def _unowned_contact_of_hal(ent):
+    from platform_api.entitlements import public as ent_api
+    from tests.entitlements.test_reconcile import run, state
+
+    run(ent, [state("hal", "sub_h")])
+    return ent_api.contact_id_for(EMAIL["hal"])
+
+
+def test_a_claim_that_lands_before_the_delete_keeps_the_contact(ent, monkeypatch):
+    from platform_api.entitlements import public as ent_api
+
+    cid = _unowned_contact_of_hal(ent)
+    real = ent.store.forget_contact
+
+    def claimed_first(*args, **kwargs):
+        # A first sign-in claims the contact after anything the caller has checked.
+        ent_api.claim_for_member("u-hal", cid)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ent.store, "forget_contact", claimed_first)
+
+    with pytest.raises(ent_api.MemberExists) as err:
+        ent_api.forget_unowned_contact(EMAIL["hal"], OWNER, T0)
+
+    assert "@" not in str(err.value) and "@" not in repr(err.value)
+    assert ent.store.contact_ids_for_member("u-hal") == [cid]
+    assert len(ent.store.entitlements_for_contacts([cid])) == 1
+    assert ent.store.audit_for(cid) == []
+
+
+def test_a_contact_gone_before_the_delete_is_not_reported_as_forgotten(ent, monkeypatch):
+    from platform_api.entitlements import public as ent_api
+
+    cid = _unowned_contact_of_hal(ent)
+    real = ent.store.forget_contact
+
+    def gone_first(*args, **kwargs):
+        real(*args, **kwargs)  # another call forgets it first
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ent.store, "forget_contact", gone_first)
+
+    assert ent_api.forget_unowned_contact(EMAIL["hal"], OWNER, T0) is False
+    assert len(ent.store.audit_for(cid)) == 1  # the other call's entry only

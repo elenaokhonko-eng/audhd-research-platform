@@ -355,6 +355,7 @@ def test_the_firestore_stores_pass_the_deletion_checks() -> None:
     from platform_api.adapters.firestore_entitlements import FirestoreEntitlementStore
     from platform_api.adapters.firestore_members import FirestoreMemberStore
     from tests.entitlements.store_conformance import (
+        check_a_forget_that_requires_no_owner_refuses_an_owned_contact,
         check_forget_contact_removes_the_contact_and_its_records_only,
     )
     from tests.identity.store_conformance import (
@@ -363,6 +364,9 @@ def test_the_firestore_stores_pass_the_deletion_checks() -> None:
     )
 
     check_forget_contact_removes_the_contact_and_its_records_only(
+        FirestoreEntitlementStore(_client())
+    )
+    check_a_forget_that_requires_no_owner_refuses_an_owned_contact(
         FirestoreEntitlementStore(_client())
     )
     check_delete_removes_one_member_and_their_requests(FirestoreMemberStore(_client()))
