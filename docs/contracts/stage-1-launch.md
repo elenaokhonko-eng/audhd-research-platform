@@ -53,8 +53,13 @@ Admin routes (called by `platform-cli`):
 | `PUT /v1/admin/campaigns` · `PUT /v1/admin/promotions` | The validated contents of the configuration file | `{written: <n>}` |
 | `PUT /v1/admin/launch` | `{join_open, library_open, promotions_open}` (any subset) | The stored switches |
 | `GET /v1/admin/launch/report` | – | Counts per campaign and promotion |
+| `GET /v1/admin/promotions` | – | `{promotions: [{id, channel, starts_at, ends_at, counts}]}`: the stored promotions with their counts, for `platform-cli promo` and the launch report. Audited as `admin.read` |
 | `GET /v1/admin/support-requests` | – | `{requests: [...]}` with `member_uid`, `kind`, `note`, `created_at` |
 | `POST /v1/admin/library/publish` | `{staging_prefix, dry_run}` | `PublishReport` |
+| `GET /v1/admin/deletions` | – | `{pending: [{uid, requested_at}]}`, oldest first. Audited as `admin.read` |
+| `POST /v1/admin/members/{uid}/deletion-request` | – | `{status: "deletion_requested"}`. For a request the member made in writing. 404 for an unknown uid. Calling it again changes nothing. Audited as `member.deletion_requested` |
+| `POST /v1/admin/members/{uid}/delete` | – | `{}`. 404 for an unknown uid, 422 when the member has not asked, 503 when the sign-in provider could not be reached (run it again). Audited as `member.deleted` |
+| `POST /v1/admin/contacts/forget` | `{email}` in the body, never in the address | `{forgotten: true \| false}`; `false` when no contact exists. 409 `member_exists` when a member owns the contact: that person is removed through the two member routes. Audited as `contact.forgotten` under the coded id |
 
 ```jsonc
 // Member
@@ -111,7 +116,7 @@ Other modules and the HTTP layer use only these. Types are Pydantic models in th
 | | `grants_due(entitlements: list[Entitlement], campaigns: list[Campaign], now) -> list[GrantSpec]` | **Pure.** The grant policy of the design, §5.4, over every open campaign that has one. Uses each entitlement's `valid_from` for `paid_since_before` and its `plan_interval` for `plan_intervals`; an entitlement without a plan interval never satisfies a policy that sets `plan_intervals` |
 | | `apply_grant_policies(contact_id: str, now) -> list[str]` | Creates the grants that are due for a contact that has a member. Called at sign-in and from `apply_plan`. Idempotent |
 | | `record_arrival(uid: str, campaign: Campaign, recognition: str) -> None` | Sets `joined_via` on first sign-in only; increments the campaign's counts |
-| `commerce` | `stripe_reconcile(dry_run: bool) -> SyncRun` | Lists subscriptions, maps each to a `SourceState`, calls `plan_reconcile` and `apply_plan` |
+| `commerce` | `stripe_reconcile(dry_run: bool, requested_by: RequestedBy, now) -> SyncRun` | Lists subscriptions, maps each to a `SourceState`, calls `plan_reconcile` and `apply_plan` |
 | | `request_refresh(uid: str \| None, now) -> RefreshTicket` | Starts the `stripe-reconcile` job through the Cloud Run Jobs API unless one completed within the last 60 seconds or one is running. `platform-api` never reads the Stripe key |
 | | `active_promotions(audience: Audience, now) -> list[Promotion]` · `upgrade_options(uid, now) -> UpgradeOptions` | |
 | `library` | `catalogue(access: Access) -> list[ItemCard]` · `item(sku, access) -> ItemDetail` | |
@@ -131,6 +136,8 @@ Refinements made when the Core plan was written (2026-11-20):
 - **`Join.recognition`** is `paid` when the member's tier is paid or they hold a live record from a Substack source, whatever that record unlocks.
 - **Records with a stated lifetime carry `expires_at`**, a timestamp Firestore's time-to-live policy acts on. The code that creates the record writes it: `downloads` and `support_requests` 365 days after creation, `audit_log` 730 days after the entry, `rate_limits` 2 days after the window ends. The lifetimes are those of the privacy notice.
 - **Deleting a member (task card C8):** `identity.public.delete_member(uid, actor, now)` and `platform-cli member delete --uid <uid>` remove the member record, the contact record and the entitlements of a member whose status is `deletion_requested`, and write one audit entry under the coded id. `platform-cli member deletions` lists the requests that are waiting.
+- **Deletion asked for in writing (owner's decision, 2026-11-23):** `identity.public.request_deletion_by_owner(uid, actor, now)` does what the member's own button does (status `deletion_requested`, sessions ended) and writes one audit entry `member.deletion_requested` naming the owner's account; `platform-cli member request-deletion --uid <uid>` calls it. `entitlements.public.forget_unowned_contact(email, actor, now) -> bool` forgets a contact no member owns and refuses (`MemberExists`) one a member owns; `platform-cli contact forget --email-stdin` calls it. `ContactView` gains `member_uid` (the owning member's uid, or null), so `contact show --email-stdin` tells the owner which uid to name.
+- **After a deletion, the sources still speak (owner's decision, 2026-11-23).** Nothing marks a forgotten contact. While the person's Substack subscription continues, the next reconcile or roster import creates a new contact with no member; the privacy notice says so. A marker that stops the re-import is not part of the launch track.
 - **`sync_runs.requested_by`** is `owner` for a run the owner started with that setting and `schedule` for every other run, including one started by "Check again": `platform-api` may start the job but may not change a run's settings.
 - **The reconcile's schedule is created paused**; the owner switches it on after the first good real run.
 - **`entitlements.public` re-exports** the models other modules may use: `SourceState`, `Guard`, `Entitlement`, `ChannelsPatch`, `Access`, `Reason`, `LaunchConfig`, `Campaign`, `AuditEntry`.
@@ -189,13 +196,15 @@ class FileDirectory:                 # reads Substack's export file; satisfies S
 | Collection | Fields |
 | --- | --- |
 | `campaigns/{slug}` (replaces `invite_waves`; the slug is the id and never changes) | `audience`, `opens_at`, `closes_at`, `is_default`, `grant` (`grant`, `months`, `starts`, `fixed_until`, `requires_live_source[]`, `paid_since_before`, `plan_intervals[]` or null) or null, `copy` (`headline`, `body`, `cta`), `counts` (`arrivals`, `recognised_paid`, `grants_created`), `updated_at`, `updated_by` |
-| `promotions/{promotion_id}` | `channel`, `audience[]`, `plan_interval`, `starts_at`, `ends_at`, `substack_offer_url`, `stripe_coupon_id` (later), `display`, `counts` (`upgrades_in_window`), `updated_at`, `updated_by` |
+| `promotions/{promotion_id}` (an id never contains `:` or `/`) | `channel`, `audience[]`, `plan_interval`, `starts_at`, `ends_at`, `substack_offer_url`, `stripe_coupon_id` (later), `display`, `counts` (`upgrades_in_window`), `updated_at`, `updated_by` |
 | `support_requests/{auto}` | `member_uid`, `kind`, `note`, `status` (`open`, `done`), `created_at`. Zone 1; the note is never copied into an event or a log |
 | `config/launch` | `join_open`, `library_open`, `promotions_open` (booleans), `reconcile_max_age_seconds`, `required_terms_version`, `required_privacy_version`, `substack_account_url` (the page of the publication where a subscriber changes their plan) |
 | `members/{uid}` gains | `joined_via` (campaign slug), `terms_accepted.privacy_version` |
 | `contacts/{contact_id}` changes | `invite` becomes `{campaign, state}`; `channels.substack.last_seen_in_roster` is written by every roster import |
 | `entitlements/{entitlement_id}` clarifies | `valid_from` is the source's `started_at`. For an owner grant or a launch grant it is the moment of the grant. `plan_interval` (`month`, `year` or null) is stored from the source state. A grant whose name starts with `status:` unlocks no section and no item; it is listed in `reasons` so the Account page can explain it |
-| `sync_runs/{auto}` gains | `kind` (`stripe_reconcile`, `roster_import`), `dry_run`, `state` (`running`, `completed`, `failed`), `guard` (`passed`, `blocked`), `unseen`, counts by action, `requested_by` (`schedule`, `member`, `owner`) |
+| `sync_runs/{auto}` gains | `kind` (`stripe_reconcile`, `roster_import`), `dry_run`, `state` (`running`, `completed`, `failed`), `guard` (`passed`, `blocked`), `counts` (counts by action, `unseen` among them, and the run's other counts), `requested_by` (`schedule`, `member`, `owner`), `started_at`, `finished_at` |
+| `promotion_upgrades/{promotion_id}:{contact_id}` | `promotion_id`, `contact_id`. Written once, in the transaction that adds one to the promotion's `counts.upgrades_in_window`, so a contact is counted once per promotion. A promotion id never contains `:` or `/` |
+| `config/reconcile_slot` | One field per run kind (`stripe_reconcile`): the time of the last start. Taken in a transaction by `request_refresh`, so two requests in the same 60 seconds start one job |
 
 ## 5. Events (additions to [09 §4](../architecture/09-events-and-data-model.md))
 
@@ -225,6 +234,8 @@ Settings are read by `Settings` with the `PLATFORM_` prefix. Values that identif
 | `PLATFORM_STRIPE_SUBSTACK_APPLICATION` | The application id that marks a subscription as created by Substack |
 | `PLATFORM_STRIPE_TEST_CHANNEL_METADATA` | Dev only. When true, a sandbox subscription with metadata `test_channel=substack` is classified as created by Substack, because a sandbox cannot reproduce another platform's application id. `Settings` refuses to start with this set when `PLATFORM_ENV` is `prod` |
 | `PLATFORM_SUBSTACK_GRANT_MONTH`, `PLATFORM_SUBSTACK_GRANT_YEAR` | What a paying Substack reader on a monthly, respectively annual, plan is recorded as: `tier:paid` (the platform is included) or `status:substack_paid` (a status that unlocks nothing by itself and only satisfies a grant policy). A reader whose plan interval is unknown (a roster row with an empty plan: complimentary, gift, billed by Apple) is always recorded as `status:substack_paid`; the owner gives such a reader the paid tier with an owner grant after review. The owner's commercial decision; set on the reconcile and roster jobs from Terraform variables |
+| `PLATFORM_GRACE_DAYS` | Days a `past_due` Stripe subscription keeps access, counted from its latest unpaid invoice. Default 21, at least 1 |
+| `PLATFORM_JOB_DRY_RUN`, `PLATFORM_JOB_REQUESTED_BY` | Set by the owner on one execution of `stripe-reconcile` or `roster-import` (`--update-env-vars`): `1` for a dry run (anything but empty, `0` or `1` stops the job), and `owner`. A job exits `0` when its run completed and passed, `1` when it failed (also for a failure before the run starts), `2` when the guard blocked it |
 | `PLATFORM_LIBRARY_BUCKET` | Private bucket for library files |
 | `PLATFORM_LIBRARY_STAGING_BUCKET` | Bucket where the owner places item folders before publishing |
 | `PLATFORM_SESSION_TTL_DAYS` | Session cookie lifetime |
@@ -244,19 +255,21 @@ Settings of `web` (read on the server at request time; none is prefixed `NEXT_PU
 | Job (`platform-cli job <name>`) | Runs | Schedule |
 | --- | --- | --- |
 | `stripe-reconcile` | `commerce.stripe_reconcile(dry_run=False)` | Cloud Scheduler; the period is a Terraform variable, shortened while a campaign is open. Also started by `platform-api` on request |
-| `roster-import` | Reads the newest object in the roster inbox, builds states for paid rows that have no live `substack_stripe` entitlement, plans and applies. Refuses to write unless the latest `stripe_reconcile` run completed and passed its guard in the last 24 hours | Started by the owner |
+| `roster-import` | Reads the newest object in the roster inbox, builds states for paid rows that have no live `substack_stripe` entitlement, plans and applies. Refuses to write unless the latest real `stripe_reconcile` run completed and passed its guard in the last 24 hours. Also refuses, writing nothing, an export without a `Stripe plan` column, a cut-off export, or one holding a plan value the Desk does not recognise. Builds no state for a row with a plan interval (a card payer), nor for a row whose paid-until date has passed | Started by the owner |
 | `selfcheck` | As in S1.0 | On deploy |
 
 | Owner command | Does |
 | --- | --- |
 | `gcloud run jobs execute stripe-reconcile --wait` (with `--update-env-vars PLATFORM_JOB_DRY_RUN=1` for a dry run) | Runs the job; the runbook has the exact command. At launch this replaces a `platform-cli` wrapper |
 | `gcloud storage cp <csv> gs://<roster inbox>/` then `gcloud run jobs execute roster-import --wait` | Places the export in the roster inbox and runs the import; dry run as above |
-| `platform-cli runs show [--kind stripe_reconcile \| roster_import]` | Prints the latest runs: counts by action, the unseen list's size and the guard decision |
+| `platform-cli runs show [--kind stripe_reconcile \| roster_import] [--limit 1–20]` | Prints the latest runs: counts by action, the unseen list's size and the guard decision |
 | `platform-cli campaign apply --file <yaml>` · `platform-cli promo apply --file <yaml>` | Validates and writes campaigns and promotions |
 | `platform-cli launch set --join-open true \| false` (and `--library-open`, `--promotions-open`) | The layer switches |
 | `platform-cli launch report` | Counts per campaign and promotion; no emails |
 | `platform-cli contact show --email-stdin` · `platform-cli grant create --email-stdin --grant tier:paid --months <n> --reason <text>` · `platform-cli grant revoke --id <id> --reason <text>` | The inspector at launch, through the admin routes. Each read and change is written to the audit log under the owner's account |
 | `platform-cli support list` | Open support requests |
+| `platform-cli member deletions` · `platform-cli member request-deletion --uid <uid>` · `platform-cli member delete --uid <uid>` | Lists the deletion requests that are waiting; records a request a member made in writing; removes a member who asked. `contact show --email-stdin` gives the uid |
+| `platform-cli contact forget --email-stdin` | Forgets a contact no member owns. Reads one address from standard input, never from an argument. Prints a reminder that a reader who still pays through Substack is found again by the next reconcile |
 | `gcloud storage cp -r <item folders> gs://<staging bucket>/<name>/` then `platform-cli library publish --staging-prefix <name> [--dry-run]` | Validates each item's manifest and file and publishes it by version; prints one line per item |
 
 ## 7. Infrastructure names (Terraform outputs the other lanes read)

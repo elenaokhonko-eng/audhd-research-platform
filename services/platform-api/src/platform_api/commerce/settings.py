@@ -9,14 +9,18 @@ Grant = Literal["tier:paid", "status:substack_paid"]
 class CommerceSettings(BaseSettings):
     """Settings of the commerce lane, read from PLATFORM_* environment variables."""
 
-    model_config = SettingsConfigDict(env_prefix="PLATFORM_")
+    # A refused setting's message names the rule, never the values: some identify accounts.
+    model_config = SettingsConfigDict(env_prefix="PLATFORM_", hide_input_in_errors=True)
 
     env: Literal["local", "dev", "prod"] = "local"
     stripe_substack_application: str = ""
     stripe_test_channel_metadata: bool = False
     substack_grant_month: Grant = "status:substack_paid"
     substack_grant_year: Grant = "status:substack_paid"
-    reconcile_job: str = ""
+    # empty, or the job's full resource name
+    reconcile_job: str = Field(
+        default="", pattern=r"^(projects/[^/]+/locations/[^/]+/jobs/[^/]+)?$"
+    )
     roster_inbox_bucket: str = ""
     grace_days: int = Field(default=21, ge=1)
 
