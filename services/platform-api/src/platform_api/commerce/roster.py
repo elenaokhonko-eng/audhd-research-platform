@@ -4,7 +4,8 @@ Only rows without a plan interval (complimentary, gift, billed by Apple) whose r
 no live `substack_stripe` record become `substack_roster` records, as `status:substack_paid`.
 A row with a plan interval is a card payer: Stripe is the authority for those, so such a
 row is counted and never granted. No state is ever `expired`, so an import ends nothing;
-people the file leaves out are unseen.
+people the file leaves out are unseen. A row whose paid-until date is not later than the
+export's date writes no contact, whatever its kind.
 
 Fail safe: the import refuses unless the latest real Stripe reconcile completed with its
 guard passed less than 24 hours ago; a cut-off file, or one with a plan the Desk cannot
@@ -172,7 +173,8 @@ def _work(
     states: list[SourceState] = []
     for record in listing.records:
         contact_id = entitlements.contact_id_for(record.email)
-        if not dry_run:
+        ended = record.paid_until is not None and record.paid_until <= listing.exported_at
+        if not dry_run and not ended:  # an ended row creates and refreshes no contact
             counts["writing_contacts"] = 1  # from here a failure may have written some contacts
             entitlements.upsert_contact(
                 record.email,
@@ -196,7 +198,7 @@ def _work(
             if contact_id in roster_live:
                 counts["roster_record_now_card_payer"] += 1
             continue
-        if record.paid_until is not None and record.paid_until <= listing.exported_at:
+        if ended:
             # No new record on an ended period; a held one is left as it is (unseen, not ended).
             counts["expired_rows"] += 1
             if contact_id in held_since:

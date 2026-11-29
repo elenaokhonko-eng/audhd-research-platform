@@ -1,8 +1,9 @@
 """The cloud versions of the commerce ports: Firestore, Cloud Run, Cloud Storage, Secret Manager.
 
 Collections (contracts section 4): `sync_runs/{auto}` (a `SyncRun` as it dumps),
-`promotions/{promotion_id}`, `promotion_upgrades/{promotion_id}:{contact_id}`, and the
-document `config/reconcile_slot` (the last start of each kind, for `acquire_start_slot`).
+`promotions/{promotion_id}`, `promotion_upgrades/{promotion_id}:{contact_id}` (with
+`expires_at`, which the collection's time-to-live policy acts on), and the document
+`config/reconcile_slot` (the last start of each kind, for `acquire_start_slot`).
 
 The feature modules may not import `platform_api.adapters` (`.importlinter`), so the small
 transaction helper and the lazy client below follow Core's `in_transaction` and `Lazy`
@@ -31,6 +32,7 @@ from google.cloud.firestore import FieldFilter, Increment
 
 from platform_api.commerce.models import Promotion, RequestedBy, RunKind, SyncRun
 from platform_api.commerce.ports import (
+    UPGRADE_KEPT_FOR,
     JobStarter,
     JobStartError,
     PromotionStore,
@@ -241,7 +243,7 @@ class FirestorePromotionStore:
         if refs:
             _in_transaction(self._client, work)
 
-    def count_once(self, promotion_id: str, contact_id: str) -> bool:
+    def count_once(self, promotion_id: str, contact_id: str, now: datetime) -> bool:
         if not promotion_id or not contact_id or "/" in promotion_id + contact_id:
             raise ValueError("a promotion id and a contact id are names without '/'")
         if ":" in promotion_id:  # as `Promotion` refuses it: the key stays one per pair
@@ -254,7 +256,12 @@ class FirestorePromotionStore:
             counted = upgrade.get(transaction=transaction).exists
             if not held or counted:
                 return False
-            transaction.create(upgrade, {"promotion_id": promotion_id, "contact_id": contact_id})
+            record = {
+                "promotion_id": promotion_id,
+                "contact_id": contact_id,
+                "expires_at": now + UPGRADE_KEPT_FOR,
+            }
+            transaction.create(upgrade, record)
             transaction.update(promotion, {"counts.upgrades_in_window": Increment(1)})
             return True
 
