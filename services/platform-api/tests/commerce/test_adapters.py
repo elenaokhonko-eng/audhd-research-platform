@@ -344,9 +344,9 @@ def test_promotions_keep_their_counts_and_count_each_pair_once():
     db = OrderedFirestore()
     store = FirestorePromotionStore(db)
     store.put_all([_promotion()])
-    assert store.count_once("offer-1", "c-1") is True
-    assert store.count_once("offer-1", "c-1") is False
-    assert store.count_once("offer-2", "c-1") is False  # no such promotion
+    assert store.count_once("offer-1", "c-1", T0) is True
+    assert store.count_once("offer-1", "c-1", T0) is False
+    assert store.count_once("offer-2", "c-1", T0) is False  # no such promotion
     assert ("promotion_upgrades", "offer-1:c-1") in db.docs
     store.put_all([_promotion(display={"headline": "Changed"}), _promotion(id="offer-2")])
     held = {p.id: p for p in store.list()}
@@ -372,12 +372,38 @@ def test_a_count_that_cannot_commit_raises_and_counts_nothing():
     store.put_all([_promotion()])
     db.abort_commits = True
     with pytest.raises(RuntimeError):
-        store.count_once("offer-1", "c-1")
+        store.count_once("offer-1", "c-1", T0)
     assert store.list()[0].counts == {} and ("promotion_upgrades", "offer-1:c-1") not in db.docs
     db.abort_commits = False
     for bad in ("offer/1", "offer:1"):
         with pytest.raises(ValueError):
-            store.count_once(bad, "c-1")
+            store.count_once(bad, "c-1", T0)
+
+
+def test_an_upgrade_record_expires_after_730_days():
+    from platform_api.commerce.adapters import FirestorePromotionStore
+
+    db = OrderedFirestore()
+    store = FirestorePromotionStore(db)
+    store.put_all([_promotion()])
+    assert store.count_once("offer-1", "c-1", T0) is True
+    assert db.docs[("promotion_upgrades", "offer-1:c-1")] == {
+        "promotion_id": "offer-1",
+        "contact_id": "c-1",
+        "expires_at": T0 + timedelta(days=730),
+    }
+
+
+def test_counting_twice_keeps_the_first_expiry():
+    from platform_api.commerce.adapters import FirestorePromotionStore
+
+    db = OrderedFirestore()
+    store = FirestorePromotionStore(db)
+    store.put_all([_promotion()])
+    assert store.count_once("offer-1", "c-1", T0) is True
+    assert store.count_once("offer-1", "c-1", T0 + timedelta(days=1)) is False
+    held = db.docs[("promotion_upgrades", "offer-1:c-1")]
+    assert held["expires_at"] == T0 + timedelta(days=730)
 
 
 # Cloud Run, the bucket and Secret Manager, with stand-ins for their clients.
