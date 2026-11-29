@@ -71,6 +71,9 @@ class AdminClient:
         )["contact"]
         return found
 
+    def contact_forget(self, email: str) -> bool:
+        return bool(self._call("POST", "/v1/admin/contacts/forget", {"email": email})["forgotten"])
+
     def grant_create(
         self,
         email: str,
@@ -105,6 +108,16 @@ class AdminClient:
     def support_list(self) -> list[dict[str, Any]]:
         requests: list[dict[str, Any]] = self._call("GET", "/v1/admin/support-requests")["requests"]
         return requests
+
+    def member_deletions(self) -> list[dict[str, Any]]:
+        pending: list[dict[str, Any]] = self._call("GET", "/v1/admin/deletions")["pending"]
+        return pending
+
+    def member_request_deletion(self, uid: str) -> None:
+        self._call("POST", f"/v1/admin/members/{quote(uid, safe='')}/deletion-request")
+
+    def member_delete(self, uid: str) -> None:
+        self._call("POST", f"/v1/admin/members/{quote(uid, safe='')}/delete")
 
     def library_publish(self, staging_prefix: str, dry_run: bool) -> dict[str, Any]:
         report: dict[str, Any] = self._call(

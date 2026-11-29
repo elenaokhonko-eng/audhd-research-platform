@@ -321,3 +321,213 @@ def test_a_grant_with_a_bad_name_is_refused_before_any_contact_is_made(admin, en
     )
     assert r.status_code == 422 and r.json()["error"]["code"] == "validation_failed"
     assert ent.store.get_contact(ent_api.contact_id_for(EMAIL["di"])) is None
+
+
+def test_the_owner_deletes_a_member_who_asked_and_no_one_else(admin, idn, ent):
+    from platform_api.identity import public as identity
+    from tests.fixtures.launch import TERMS
+    from tests.fixtures.people import T0
+
+    ent.store.put_launch_config(TERMS)
+    signed = admin.post("/v1/session/resolve", json={"id_token": "fake-token:bo"})
+    assert signed.status_code == 200
+    assert admin.post("/v1/admin/members/u-nobody/delete").status_code == 404
+    refused = admin.post("/v1/admin/members/u-bo/delete")
+    assert refused.status_code == 422 and refused.json()["error"]["code"] == "validation_failed"
+    assert admin.get("/v1/admin/deletions").json() == {"pending": []}
+
+    identity.request_deletion("u-bo", T0)
+    assert admin.get("/v1/admin/deletions").json() == {
+        "pending": [{"uid": "u-bo", "requested_at": "2026-11-20T00:00:00Z"}]
+    }
+    done = admin.post("/v1/admin/members/u-bo/delete")
+    assert (done.status_code, done.json()) == (200, {})
+    assert idn.members.get("u-bo") is None and idn.provider.deleted == ["u-bo"]
+    assert admin.post("/v1/admin/members/u-bo/delete").status_code == 404
+    assert admin.get("/v1/admin/deletions").json() == {"pending": []}
+    assert route_entries(ent, "u-bo") == [
+        ("owner:acc-1", "member.deleted", "422"),
+        ("owner:acc-1", "member.deleted", "200"),
+        ("owner:acc-1", "member.deleted", "404"),
+    ]
+    assert [a.action for a in ent.store.audit_for("admin") if "route" in a.evidence] == [
+        "admin.read",
+        "admin.read",
+        "admin.read",
+    ]
+    assert route_entries(ent, "u-nobody") == [("owner:acc-1", "member.deleted", "404")]
+
+
+def test_a_provider_that_fails_once_answers_503_and_a_retry_finishes(admin, idn, ent):
+    from platform_api.identity import public as identity
+    from platform_api.identity.provider import ProviderError
+    from tests.fixtures.launch import TERMS
+
+    ent.store.put_launch_config(TERMS)
+    signed = admin.post("/v1/session/resolve", json={"id_token": "fake-token:ana"}).json()
+    cookie = {"X-Member-Session": signed["session"]["cookie"]}
+    admin.post(
+        "/v1/me/terms-acceptance",
+        headers=cookie,
+        json={"terms_version": "t1", "privacy_version": "p1"},
+    )
+    filed = admin.post(
+        "/v1/me/support-requests", headers=cookie, json={"kind": "other", "note": "n"}
+    )
+    assert filed.status_code == 200
+    admin.post("/v1/me/deletion-request", headers=cookie)
+    [cid] = ent.store.contact_ids_for_member("u-ana")
+    real, calls = idn.provider.delete_user, []
+
+    def fails_once(uid):
+        calls.append(uid)
+        if len(calls) == 1:
+            raise ProviderError("the sign-in account could not be deleted")
+        real(uid)
+
+    idn.provider.delete_user = fails_once
+    first = admin.post("/v1/admin/members/u-ana/delete")
+    assert first.status_code == 503 and first.json()["error"]["code"] == "unavailable"
+    assert "u-ana" not in first.text and "@" not in first.text
+    held = idn.members.get("u-ana")
+    assert held is not None and held.status == "deletion_requested"
+    assert ent.store.get_contact(cid) is None
+    assert [r for r in idn.members.support_requests() if r.member_uid == "u-ana"] == []
+    assert [r.uid for r in identity.pending_deletions()] == ["u-ana"]
+
+    second = admin.post("/v1/admin/members/u-ana/delete")
+    assert (second.status_code, second.json()) == (200, {})
+    assert idn.members.get("u-ana") is None and idn.provider.deleted == ["u-ana"]
+    assert route_entries(ent, "u-ana") == [
+        ("owner:acc-1", "member.deleted", "503"),
+        ("owner:acc-1", "member.deleted", "200"),
+    ]
+
+
+def test_another_fault_of_a_delete_is_not_reported_as_not_asked(admin, idn, ent, caplog):
+    from platform_api.identity import public as identity
+    from tests.fixtures.people import T0
+
+    signed_in(admin, ent, "bo")
+    identity.request_deletion("u-bo", T0)
+
+    def broken(*args, **kwargs):
+        raise ValueError(f"bad document of {EMAIL['bo']}")
+
+    ent.store.forget_contact = broken
+    with caplog.at_level(logging.DEBUG):
+        r = admin.post("/v1/admin/members/u-bo/delete")
+
+    assert r.status_code == 500 and r.json()["error"]["code"] == "internal_error"
+    assert "has not asked" not in r.text
+    assert "@" not in r.text and "@" not in caplog.text
+    assert idn.members.get("u-bo") is not None
+    assert route_entries(ent, "u-bo") == [("owner:acc-1", "member.deleted", "500")]
+
+
+# A deletion asked for in writing (plan Task 10, added on 2026-11-23).
+
+
+def signed_in(admin, ent, name):
+    from tests.fixtures.launch import TERMS
+
+    ent.store.put_launch_config(TERMS)
+    r = admin.post("/v1/session/resolve", json={"id_token": f"fake-token:{name}"})
+    assert r.status_code == 200
+
+
+def test_a_written_request_is_recorded_and_an_unknown_uid_is_not_found(admin, idn, ent):
+    signed_in(admin, ent, "bo")
+    missing = admin.post("/v1/admin/members/u-nobody/deletion-request")
+    assert missing.status_code == 404 and missing.json()["error"]["code"] == "not_found"
+    assert [a.evidence for a in ent.store.audit_for("u-nobody")] == [
+        {"route": "members/deletion-request", "outcome": "404"}
+    ]
+
+    for _ in range(2):
+        done = admin.post("/v1/admin/members/u-bo/deletion-request")
+        assert (done.status_code, done.json()) == (200, {"status": "deletion_requested"})
+    assert idn.members.get("u-bo").status == "deletion_requested"
+    assert route_entries(ent, "u-bo") == [("owner:acc-1", "member.deletion_requested", "200")] * 2
+    [change] = [a for a in ent.store.audit_for("u-bo") if "route" not in a.evidence]
+    assert (change.actor, change.action) == ("owner:acc-1", "member.deletion_requested")
+
+
+def test_forgetting_an_address_with_no_contact_changes_nothing(admin, ent):
+    from platform_api.entitlements import public as ent_api
+
+    admin.post(
+        "/v1/admin/entitlements",
+        json={"email": EMAIL["di"], "grant": "tier:paid", "months": 6, "reason": "comp"},
+    )
+    di = ent_api.contact_id_for(EMAIL["di"])
+    held, records = ent.store.get_contact(di), ent.store.entitlements_for_contacts([di])
+    bo = ent_api.contact_id_for(EMAIL["bo"])
+
+    r = admin.post("/v1/admin/contacts/forget", json={"email": EMAIL["bo"]})
+
+    assert (r.status_code, r.json()) == (200, {"forgotten": False})
+    assert ent.store.get_contact(bo) is None
+    assert ent.store.get_contact(di) == held
+    assert ent.store.entitlements_for_contacts([di]) == records
+    assert [a.evidence for a in ent.store.audit_for(bo)] == [
+        {"route": "contacts/forget", "outcome": "200"}
+    ]
+    bad = admin.post("/v1/admin/contacts/forget", json={"email": "not-an-address"})
+    assert bad.status_code == 422 and bad.json()["error"]["code"] == "validation_failed"
+    assert "not-an-address" not in bad.text
+
+
+def test_a_contact_a_member_owns_is_not_forgotten(admin, idn, ent):
+    from platform_api.entitlements import public as ent_api
+    from tests.fixtures.people import T0
+
+    signed_in(admin, ent, "bo")
+    cid = ent_api.contact_id_for(EMAIL["bo"])
+    held, records = ent.store.get_contact(cid), ent.store.entitlements_for_contacts([cid])
+    found = admin.post("/v1/admin/contacts/search", json={"email": EMAIL["bo"]}).json()["contact"]
+    assert (found["has_member"], found["member_uid"]) == (True, "u-bo")
+    before = ent.store.audit_for(cid)
+
+    r = admin.post("/v1/admin/contacts/forget", json={"email": EMAIL["bo"]})
+
+    assert r.status_code == 409 and r.json()["error"]["code"] == "member_exists"
+    with pytest.raises(ent_api.MemberExists) as err:
+        ent_api.forget_unowned_contact(EMAIL["bo"], "owner:acc-1", T0)
+    assert "@" not in str(err.value)
+    assert ent.store.get_contact(cid) == held
+    assert ent.store.entitlements_for_contacts([cid]) == records
+    assert idn.members.get("u-bo") is not None
+    assert [a.evidence for a in ent.store.audit_for(cid)[len(before) :]] == [
+        {"route": "contacts/forget", "outcome": "409"}
+    ]
+
+
+def test_neither_written_request_route_shows_or_keeps_the_address(admin, ent, caplog):
+    from platform_api.entitlements import public as ent_api
+
+    signed_in(admin, ent, "bo")
+    admin.post(
+        "/v1/admin/entitlements",
+        json={"email": EMAIL["di"], "grant": "tier:paid", "months": 6, "reason": "comp"},
+    )
+    di, bo = ent_api.contact_id_for(EMAIL["di"]), ent_api.contact_id_for(EMAIL["bo"])
+    forget = "/v1/admin/contacts/forget"
+    with caplog.at_level(logging.DEBUG):
+        answers = [
+            admin.post(forget, json={"email": EMAIL["di"]}),  # forgotten
+            admin.post(forget, json={"email": EMAIL["di"]}),  # no such contact
+            admin.post(forget, json={"email": EMAIL["bo"]}),  # a member owns it
+            admin.post(forget, json={"email": f"{EMAIL['cy']}@"}),
+            admin.post(forget, json={"email": EMAIL["cy"], EMAIL["cy"]: 1}),
+            admin.post("/v1/admin/members/u-bo/deletion-request"),
+        ]
+    assert [r.status_code for r in answers] == [200, 200, 409, 422, 422, 200]
+    assert answers[0].json() == {"forgotten": True}
+    assert all("@" not in r.text for r in answers)
+    assert "@" not in caplog.text
+    entries = [e for s in (di, bo, "u-bo", "admin") for e in ent.store.audit_for(s)]
+    assert all("@" not in e.model_dump_json() for e in entries)
+    # One change entry under the coded id, besides the entry of each call.
+    forgotten = [a for a in ent.store.audit_for(di) if a.action == "contact.forgotten"]
+    assert ["route" in a.evidence for a in forgotten] == [False, True, True]

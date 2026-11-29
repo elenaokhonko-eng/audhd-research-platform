@@ -25,7 +25,14 @@ from platform_api.entitlements.models import (
     LaunchConfig,
     Source,
 )
-from platform_api.entitlements.store import ContactChange, check_write, claimed_audit
+from platform_api.entitlements.store import (
+    ContactChange,
+    ContactOwned,
+    ForgetAudit,
+    check_write,
+    claimed_audit,
+    is_owned,
+)
 
 _IN_LIMIT = 30  # the most values Firestore takes in one `in` filter
 AUDIT_LIFETIME = timedelta(days=730)  # an audit entry's `expires_at` is its `at` plus this
@@ -144,6 +151,30 @@ class FirestoreEntitlementStore:
                 transaction, [claimed_audit(eid, contact_id, uid, now) for eid in waiting]
             )
             return waiting
+
+        return in_transaction(self._client, work)
+
+    def forget_contact(
+        self, contact_id: str, audit: ForgetAudit, *, unowned_only: bool = False
+    ) -> int | None:
+        """One transaction: the entitlements, the contact and the entry go together or not at
+        all, so no contact is gone while its entitlements remain. The owner check of
+        `unowned_only` reads the contact in that transaction, so a claim cannot slip past it."""
+        ref = self._contacts.document(contact_id)
+        query = self._entitlements.where(filter=FieldFilter("contact_id", "==", contact_id))
+
+        def work(transaction: firestore.Transaction) -> int | None:
+            found = _data(ref.get(transaction=transaction))  # every read before any write
+            if found is None:
+                return None
+            if unowned_only and is_owned(Contact.model_validate(found)):
+                raise ContactOwned("a member owns this contact")
+            gone = [s.id for s in query.stream(transaction=transaction)]
+            for eid in gone:
+                transaction.delete(self._entitlements.document(eid))
+            transaction.delete(ref)
+            self._stage_audit(transaction, [audit(len(gone))])
+            return len(gone)
 
         return in_transaction(self._client, work)
 

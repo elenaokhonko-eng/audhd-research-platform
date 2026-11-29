@@ -14,6 +14,16 @@ from platform_api.entitlements.models import (
 )
 
 ContactChange = Callable[[Contact | None], Contact | None]
+ForgetAudit = Callable[[int], AuditEntry]  # the entry of a forgotten contact, from the count
+
+
+class ContactOwned(Exception):
+    """A forget that required an unowned contact met one a member owns. Nothing was changed."""
+
+
+def is_owned(contact: Contact) -> bool:
+    """Whether a member has claimed the contact: `channels.platform.member_uid` is set."""
+    return contact.channels.get("platform", {}).get("member_uid") is not None
 
 
 def claimed_audit(entitlement_id: str, contact_id: str, uid: str, now: datetime) -> AuditEntry:
@@ -84,6 +94,23 @@ class EntitlementStore(Protocol):
         `updated_by = "member:<uid>"`; its status and every other field stay as stored, so a
         record a run ended meanwhile stays ended. One `entitlement.claimed` audit entry per
         record claimed is written in the same step. Returns the ids claimed.
+        """
+        ...
+
+    def forget_contact(
+        self, contact_id: str, audit: ForgetAudit, *, unowned_only: bool = False
+    ) -> int | None:
+        """Delete the contact and every entitlement of it, in one atomic step.
+
+        `audit(n)`, with n the number of entitlements deleted, is the entry written in the
+        same step. It may be called more than once (a Firestore transaction is retried), so
+        it must not have side effects. Returns n; None, with nothing deleted and nothing
+        written, when the contact does not exist. Audit entries about the contact's records
+        stay, to expire with the audit log.
+
+        With `unowned_only`, the owner of the contact is read inside the same step, so no
+        claim can land between the check and the delete: ContactOwned, with nothing deleted
+        and nothing written, when `channels.platform.member_uid` is set.
         """
         ...
 
@@ -186,6 +213,22 @@ class InMemoryStore:
             self._entitlements[e.entitlement_id] = e
             self._audit.append(claimed_audit(e.entitlement_id, contact_id, uid, now))
         return [e.entitlement_id for e in claimed]
+
+    def forget_contact(
+        self, contact_id: str, audit: ForgetAudit, *, unowned_only: bool = False
+    ) -> int | None:
+        held = self._contacts.get(contact_id)
+        if held is None:
+            return None
+        if unowned_only and is_owned(held):
+            raise ContactOwned("a member owns this contact")
+        gone = [eid for eid, e in self._entitlements.items() if e.contact_id == contact_id]
+        entry = audit(len(gone))
+        for eid in gone:
+            del self._entitlements[eid]
+        del self._contacts[contact_id]
+        self._audit.append(entry.model_copy(deep=True))
+        return len(gone)
 
     def audit_for(self, subject: str) -> list[AuditEntry]:
         return [a.model_copy(deep=True) for a in self._audit if a.subject == subject]

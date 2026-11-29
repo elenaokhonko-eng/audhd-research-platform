@@ -119,6 +119,8 @@ def _contact_show(client: AdminClient, args: argparse.Namespace) -> None:
         return
     _say("contact_id", contact["contact_id"])
     _say("has_member", contact["has_member"])
+    if contact.get("member_uid"):
+        _say("member_uid", contact["member_uid"])
     for name, channel in contact["channels"].items():
         _say(f"channel.{name}", _pairs(channel))
     for e in contact["entitlements"]:
@@ -126,6 +128,12 @@ def _contact_show(client: AdminClient, args: argparse.Namespace) -> None:
         _say("entitlement", f"{e['entitlement_id']} " + _pairs({k: e.get(k) for k in keys}))
     for a in contact["audit"]:
         _say("audit", f"{a['at']} {a['actor']} {a['action']} {a['subject']} reason={a['reason']}")
+
+
+def _contact_forget(client: AdminClient, args: argparse.Namespace) -> None:
+    forgotten = client.contact_forget(_email_from_stdin())
+    print("forgotten" if forgotten else "no such contact")
+    print("A reader who still pays through Substack is found again by the next reconcile.")
 
 
 def _grant_create(client: AdminClient, args: argparse.Namespace) -> None:
@@ -260,6 +268,22 @@ def _support_list(client: AdminClient, args: argparse.Namespace) -> None:
         _say("request", f"{r['id']} " + _pairs({k: r[k] for k in keys}) + f" note={r['note']!r}")
 
 
+def _member_deletions(client: AdminClient, args: argparse.Namespace) -> None:
+    for r in client.member_deletions():
+        _say("uid", r["uid"])
+        _say("requested_at", r["requested_at"])
+
+
+def _member_request_deletion(client: AdminClient, args: argparse.Namespace) -> None:
+    client.member_request_deletion(args.uid)
+    _say("deletion_requested", args.uid)
+
+
+def _member_delete(client: AdminClient, args: argparse.Namespace) -> None:
+    client.member_delete(args.uid)
+    _say("deleted", args.uid)
+
+
 def _library_publish(client: AdminClient, args: argparse.Namespace) -> None:
     report = client.library_publish(args.staging_prefix, args.dry_run)
     if report["dry_run"]:
@@ -285,12 +309,15 @@ def _parser() -> argparse.ArgumentParser:
     job_parser = sub.add_parser("job", help="run a job")
     job_parser.add_argument("name")
 
-    contact = sub.add_parser("contact", help="look a contact up").add_subparsers(
+    contact = sub.add_parser("contact", help="look a contact up, or forget it").add_subparsers(
         dest="action", required=True
     )
     show = contact.add_parser("show", help="the address is read from standard input")
     show.add_argument("--email-stdin", action="store_true", required=True)
     show.set_defaults(run=_contact_show)
+    forget = contact.add_parser("forget", help="forget a contact no member owns")
+    forget.add_argument("--email-stdin", action="store_true", required=True)
+    forget.set_defaults(run=_contact_forget)
 
     grant = sub.add_parser("grant", help="grant or revoke by hand").add_subparsers(
         dest="action", required=True
@@ -345,6 +372,19 @@ def _parser() -> argparse.ArgumentParser:
         dest="action", required=True
     )
     support.add_parser("list").set_defaults(run=_support_list)
+
+    member = sub.add_parser("member", help="deletions members asked for").add_subparsers(
+        dest="action", required=True
+    )
+    member.add_parser("deletions", help="the requests that are waiting").set_defaults(
+        run=_member_deletions
+    )
+    asked = member.add_parser("request-deletion", help="record a request made in writing")
+    asked.add_argument("--uid", required=True)
+    asked.set_defaults(run=_member_request_deletion)
+    delete = member.add_parser("delete", help="delete a member who asked to be deleted")
+    delete.add_argument("--uid", required=True)
+    delete.set_defaults(run=_member_delete)
 
     library = sub.add_parser("library", help="the library").add_subparsers(
         dest="action", required=True
