@@ -59,8 +59,8 @@ locals {
 
   # Collections whose records carry expires_at, written by the code when it creates the record
   # from the lifetimes in the privacy notice: downloads and support requests 12 months, audit
-  # records 24 months, rate-limit counters 2 days.
-  expiring_collections = toset(["downloads", "support_requests", "audit_log", "rate_limits"])
+  # records and promotion upgrade records 24 months, rate-limit counters 2 days.
+  expiring_collections = toset(["downloads", "support_requests", "audit_log", "rate_limits", "promotion_upgrades"])
 }
 
 resource "google_firestore_index" "this" {

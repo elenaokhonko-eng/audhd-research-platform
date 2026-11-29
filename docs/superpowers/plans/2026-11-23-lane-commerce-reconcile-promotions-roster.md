@@ -819,6 +819,33 @@ git commit -m "commerce: Stripe, Firestore, Cloud Run and bucket adapters; the t
 
 ---
 
+### Task 7 (added on 2026-11-29, after the owner's answers to the two privacy points of pull request #43)
+
+Two small changes so that what the service keeps matches the privacy notice. One pull request into `integration/stage-1`, tests first.
+
+**Files:**
+- Modify: `services/platform-api/src/platform_api/commerce/ports.py`, `adapters.py`, `promotions.py`, `roster.py`, and the in-memory promotion store beside the port
+- Test: `services/platform-api/tests/commerce/test_promotions.py`, `test_adapters.py`, `test_roster.py`
+
+**Interfaces:**
+- Changes: `PromotionStore.count_once(promotion_id: str, contact_id: str, now: datetime) -> bool` (a final argument `now`). Every implementation and the one caller in `promotions.py` change together.
+- Produces: each `promotion_upgrades` record carries `expires_at = now + timedelta(days=730)`. The Firestore time-to-live policy for the collection is already in `infra/terraform/modules/firestore_schema` (added with this plan block).
+
+- [ ] **Step 1: Write the failing tests**
+  - `test_an_upgrade_record_expires_after_730_days`: after `count_once("offer-1", "c-1", now)`, the stored record's `expires_at` equals `now + timedelta(days=730)`; on the in-memory store and on the Firestore fake.
+  - `test_counting_twice_keeps_the_first_expiry`: a second `count_once` for the same pair with a later `now` returns `False` and leaves `expires_at` as first written.
+  - `test_an_ended_row_writes_no_contact`: an import, not a dry run, whose only row has `paid_until` earlier than `exported_at` and no plan interval calls `upsert_contact` zero times, counts `expired_rows == 1` and plans nothing.
+  - `test_an_ended_row_leaves_a_held_contact_untouched`: the same row for a contact that holds a roster record: no `upsert_contact`, `expired_rows_with_record == 1`, the record unchanged (unseen, not ended).
+  - `test_a_live_row_still_writes_its_contact`: a row with `paid_until` later than `exported_at`, or with none, is upserted as before.
+- [ ] **Step 2: See them fail.** Run: `uv run pytest tests/commerce -k "expires or ended_row or live_row" -v`. Expected: FAIL (`count_once()` takes 3 positional arguments; `upsert_contact` called once).
+- [ ] **Step 3: Implement.** In `roster.py`, compute `ended = record.paid_until is not None and record.paid_until <= listing.exported_at` before the contact write and skip `upsert_contact` when it is true, for every kind of row; the later branches and counts stay as they are. In the stores, write `expires_at` in the same transaction that creates the record.
+- [ ] **Step 4: See them pass.** Run the lane's check command. Expected: the five new tests pass and nothing else changes.
+- [ ] **Step 5: Commit.** `commerce: an upgrade record expires after 24 months; an ended export row writes no contact`
+
+The pull request text says: no setting, index, identity or command changes; records written before this change carry no `expires_at` and none exist in any environment yet.
+
+---
+
 ## Exit test for this plan
 
 1. The check command passes in CI on the branch and on the cross-lane branch.
