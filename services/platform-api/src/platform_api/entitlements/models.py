@@ -141,6 +141,7 @@ class ContactView(BaseModel):
     contact_id: str
     channels: dict[str, dict[str, object]]
     has_member: bool
+    member_uid: str | None
     reasons: list[ReasonEntry]
     audit: list[AuditEntry]
 

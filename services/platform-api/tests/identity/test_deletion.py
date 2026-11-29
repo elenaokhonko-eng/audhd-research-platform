@@ -197,3 +197,90 @@ def test_a_failed_provider_step_keeps_the_record_for_a_retry(world, idn, ent):
     identity.delete_member(uid, OWNER, T0)
     assert idn.members.get(uid) is None and idn.provider.deleted == [uid]
     assert len(ent.store.audit_for(cid)) == 1
+
+
+# A deletion asked for in writing (added to Task 10 on 2026-11-23).
+
+
+def _requests_recorded(ent, uid):
+    return [a for a in ent.store.audit_for(uid) if a.action == "member.deletion_requested"]
+
+
+def test_the_owner_marks_a_member_who_never_pressed_the_button_then_deletes_them(world, idn, ent):
+    cookie = {"X-Member-Session": sign_in(world, "bo").json()["session"]["cookie"]}
+    assert world.get("/v1/me", headers=cookie).status_code == 200
+    [cid] = ent.store.contact_ids_for_member("u-bo")
+    with pytest.raises(LookupError):
+        identity.request_deletion_by_owner("u-nobody", OWNER, T0)
+    assert ent.store.audit_for("u-nobody") == []
+
+    identity.request_deletion_by_owner("u-bo", OWNER, T0)
+
+    assert world.get("/v1/me", headers=cookie).status_code == 401
+    held = idn.members.get("u-bo")
+    assert (held.status, held.deletion_requested_at) == ("deletion_requested", T0)
+    [entry] = _requests_recorded(ent, "u-bo")
+    assert (entry.actor, entry.subject, entry.at) == (OWNER, "u-bo", T0)
+    assert "@" not in entry.model_dump_json()
+
+    identity.delete_member("u-bo", OWNER, T0)
+    assert idn.members.get("u-bo") is None and ent.store.get_contact(cid) is None
+    assert _requests_recorded(ent, "u-bo") == [entry]
+
+
+def test_marking_twice_keeps_the_first_time_and_writes_one_entry(world, idn, ent):
+    from datetime import timedelta
+
+    for name in ("bo", "cy"):
+        sign_in(world, name)
+    identity.request_deletion_by_owner("u-bo", OWNER, T0)
+    identity.request_deletion_by_owner("u-bo", OWNER, T0 + timedelta(days=1))
+    assert idn.members.get("u-bo").deletion_requested_at == T0
+    assert len(_requests_recorded(ent, "u-bo")) == 1
+
+    # A member who pressed the button already: the owner's call changes nothing.
+    identity.request_deletion("u-cy", T0)
+    identity.request_deletion_by_owner("u-cy", OWNER, T0 + timedelta(days=1))
+    assert idn.members.get("u-cy").deletion_requested_at == T0
+    assert _requests_recorded(ent, "u-cy") == []
+
+
+def test_a_contact_with_no_member_is_forgotten_with_its_entitlements(ent):
+    from platform_api.entitlements import public as ent_api
+    from tests.entitlements.test_reconcile import run, state
+
+    run(ent, [state("hal", "sub_h")])
+    cid = ent_api.contact_id_for(EMAIL["hal"])
+    held = [e.entitlement_id for e in ent.store.entitlements_for_contacts([cid])]
+    assert len(held) == 1
+    published = len(ent.bus.published)
+
+    assert ent_api.forget_unowned_contact(" HAL@example.org ", OWNER, T0) is True
+
+    assert ent.store.get_contact(cid) is None
+    assert all(ent.store.get_entitlement(eid) is None for eid in held)
+    [entry] = ent.store.audit_for(cid)
+    assert (entry.action, entry.actor, entry.subject) == ("contact.forgotten", OWNER, cid)
+    assert "@" not in entry.model_dump_json()
+    assert len(ent.bus.published) == published
+    assert ent_api.forget_unowned_contact(EMAIL["hal"], OWNER, T0) is False
+    assert ent.store.audit_for(cid) == [entry]
+
+
+def test_a_forgotten_contact_a_source_still_reports_is_created_again_with_no_member(ent):
+    """Decision 1a: nothing marks a forgotten contact."""
+    from platform_api.entitlements import public as ent_api
+    from tests.entitlements.test_reconcile import run, state
+
+    states = [state("hal", "sub_h")]
+    run(ent, states)
+    cid = ent_api.contact_id_for(EMAIL["hal"])
+    assert ent_api.forget_unowned_contact(EMAIL["hal"], OWNER, T0) is True
+
+    _, report = run(ent, states, run_id="r2")
+
+    assert report.created == 1 and ent.store.get_contact(cid) is not None
+    view = ent_api.contact_view(cid, T0)
+    assert view is not None and view.has_member is False and view.member_uid is None
+    [again] = ent.store.entitlements_for_contacts([cid])
+    assert again.member_uid is None and again.status == "active"

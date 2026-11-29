@@ -37,6 +37,11 @@ AUDIT_ACTIONS: dict[tuple[str, str], tuple[str, str]] = {
     ("GET", "/v1/admin/support-requests"): ("support-requests", "admin.read"),
     ("GET", "/v1/admin/deletions"): ("deletions", "admin.read"),
     ("POST", "/v1/admin/members/{uid}/delete"): ("members/delete", "member.deleted"),
+    ("POST", "/v1/admin/members/{uid}/deletion-request"): (
+        "members/deletion-request",
+        "member.deletion_requested",
+    ),
+    ("POST", "/v1/admin/contacts/forget"): ("contacts/forget", "contact.forgotten"),
 }
 
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -110,7 +115,7 @@ Owner = Annotated[str, Depends(owner)]  # resolved once per request, with the ro
 
 
 def _about(request: Request, subject: str) -> None:
-    """Name the entitlement or contact this call is about, for its audit entry."""
+    """Name the entitlement, contact or member this call is about, for its audit entry."""
     request.state.audit_subject = subject
 
 
@@ -135,6 +140,7 @@ def search_contact(request: Request, body: SearchBody) -> dict[str, Any]:
             "contact_id": view.contact_id,
             "channels": view.channels,
             "has_member": view.has_member,
+            "member_uid": view.member_uid,
             "entitlements": [
                 {"entitlement_id": r.entitlement_id, **r.reason.model_dump(mode="json")}
                 for r in view.reasons
@@ -142,6 +148,28 @@ def search_contact(request: Request, body: SearchBody) -> dict[str, Any]:
             "audit": [a.model_dump(mode="json") for a in view.audit],
         }
     }
+
+
+@router.post("/v1/admin/contacts/forget")
+def forget_contact(request: Request, body: SearchBody, account: Owner) -> dict[str, bool]:
+    """Forgets a contact no member owns; 409 when one does. The call is audited under the
+    contact id, whether or not there is a contact."""
+    try:
+        contact_id = entitlements.contact_id_for(body.email)
+    except ValueError:
+        raise _invalid("This is not an email address.") from None
+    _about(request, contact_id)
+    try:
+        forgotten = entitlements.forget_unowned_contact(
+            body.email, f"owner:{account}", clock.utcnow()
+        )
+    except entitlements.MemberExists:
+        raise ApiError(
+            409,
+            "member_exists",
+            "A member owns this contact. Record their deletion request, then delete the member.",
+        ) from None
+    return {"forgotten": forgotten}
 
 
 @router.post("/v1/admin/entitlements")
@@ -244,6 +272,17 @@ def deletions() -> dict[str, Any]:
         for r in identity.pending_deletions()
     ]
     return {"pending": pending}
+
+
+@router.post("/v1/admin/members/{uid}/deletion-request")
+def record_deletion_request(request: Request, uid: str, account: Owner) -> dict[str, str]:
+    """A request the member made in writing. Calling it again changes nothing."""
+    _about(request, uid)
+    try:
+        identity.request_deletion_by_owner(uid, f"owner:{account}", clock.utcnow())
+    except LookupError:
+        raise ApiError(404, "not_found", "There is no such member.") from None
+    return {"status": "deletion_requested"}
 
 
 @router.post("/v1/admin/members/{uid}/delete")

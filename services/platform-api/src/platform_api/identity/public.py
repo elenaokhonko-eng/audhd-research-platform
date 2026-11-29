@@ -47,6 +47,7 @@ __all__ = [
     "member_view",
     "pending_deletions",
     "request_deletion",
+    "request_deletion_by_owner",
     "resolve_session",
 ]
 
@@ -323,6 +324,29 @@ def request_deletion(uid: str, now: datetime) -> None:
 
     _merged(uid, delete)
     end_sessions(uid)
+
+
+def request_deletion_by_owner(uid: str, actor: str, now: datetime) -> None:
+    """Record a request a member made in writing: what their own button does, and one audit
+    entry `member.deletion_requested` naming the owner.
+
+    LookupError for an unknown uid. For a member who has asked already, by either way, the
+    first time is kept and no entry is written; their sessions are ended again.
+    """
+    asked = _member(uid).status == "deletion_requested"
+    request_deletion(uid, now)
+    if asked:
+        return
+    entitlements.write_audit(
+        entitlements.AuditEntry(
+            at=now,
+            actor=actor,
+            action="member.deletion_requested",
+            subject=uid,
+            reason=None,
+            evidence={},
+        )
+    )
 
 
 def pending_deletions() -> list[MemberRef]:

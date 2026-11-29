@@ -489,3 +489,65 @@ def test_a_delete_the_service_refuses_exits_non_zero(monkeypatch, capsys):
     )
     assert cli.main(["member", "delete", "--uid", "u-bo"]) == 1
     assert "not asked" in capsys.readouterr().err
+
+
+# A deletion asked for in writing (plan Task 10, added on 2026-11-23).
+
+REMINDER = "A reader who still pays through Substack is found again by the next reconcile."
+
+
+def _type(monkeypatch, text):
+    import io
+
+    monkeypatch.setattr(cli.sys, "stdin", io.StringIO(text))
+
+
+def test_member_request_deletion_names_the_uid(monkeypatch, capsys):
+    path = "/v1/admin/members/u-bo/deletion-request"
+    sent = _cli_with(monkeypatch, {("POST", path): {"status": "deletion_requested"}})
+    assert cli.main(["member", "request-deletion", "--uid", "u-bo"]) == 0
+    assert capsys.readouterr().out == "deletion_requested: u-bo\n"
+    assert [(m, p, c) for m, p, _, c in sent] == [("POST", path, b"")]
+
+
+@pytest.mark.parametrize(("forgotten", "first"), [(True, "forgotten"), (False, "no such contact")])
+def test_contact_forget_reads_the_address_from_stdin_and_reminds(
+    monkeypatch, capsys, forgotten, first
+):
+    _type(monkeypatch, " ana@example.org \nbo@example.org\n")
+    sent = _cli_with(monkeypatch, {("POST", "/v1/admin/contacts/forget"): {"forgotten": forgotten}})
+    assert cli.main(["contact", "forget", "--email-stdin"]) == 0
+    out = capsys.readouterr()
+    assert out.out == f"{first}\n{REMINDER}\n" and out.err == ""
+    assert [(m, p, c) for m, p, _, c in sent] == [
+        ("POST", "/v1/admin/contacts/forget", b'{"email":"ana@example.org"}')
+    ]
+
+
+def test_contact_forget_refused_for_a_member_exits_non_zero(monkeypatch, capsys):
+    _type(monkeypatch, "ana@example.org\n")
+    error = {"code": "member_exists", "message": "A member owns it.", "retry_after": None}
+    monkeypatch.setattr(
+        cli, "admin_client", lambda: client(lambda r: httpx.Response(409, json={"error": error}))
+    )
+    assert cli.main(["contact", "forget", "--email-stdin"]) == 1
+    out = capsys.readouterr()
+    assert out.out == "" and out.err == "A member owns it.\n"
+
+
+@pytest.mark.parametrize("uid", ["u-bo", None])
+def test_contact_show_prints_the_member_uid_when_there_is_one(monkeypatch, capsys, uid):
+    contact = {
+        "contact_id": "c1",
+        "channels": {},
+        "has_member": uid is not None,
+        "member_uid": uid,
+        "entitlements": [],
+        "audit": [],
+    }
+    _type(monkeypatch, "bo@example.org\n")
+    _cli_with(monkeypatch, {("POST", "/v1/admin/contacts/search"): {"contact": contact}})
+    assert cli.main(["contact", "show", "--email-stdin"]) == 0
+    expected = ["contact_id: c1", f"has_member: {uid is not None}"]
+    expected += [f"member_uid: {uid}"] if uid else []
+    assert capsys.readouterr().out.splitlines() == expected

@@ -43,6 +43,8 @@ __all__ = [
     "apply_plan",
     "existing_for",
     "forget_contact",
+    "forget_unowned_contact",
+    "MemberExists",
     "Source",
     "Guard",
     "plan_reconcile",
@@ -402,6 +404,26 @@ def forget_contact(contact_id: str, actor: str, now: datetime) -> None:
     get_runtime().store.forget_contact(contact_id, entry)
 
 
+class MemberExists(Exception):
+    """A member owns the contact: that person is removed as a member, not as a contact."""
+
+
+def forget_unowned_contact(email: str, actor: str, now: datetime) -> bool:
+    """Forget the contact of an address, when no member owns it (`forget_contact`).
+
+    False when there is no contact. MemberExists, with nothing changed, when a member owns
+    it. The address is used for the contact id only.
+    """
+    contact_id = contact_id_for(email)
+    contact = get_runtime().store.get_contact(contact_id)
+    if contact is None:
+        return False
+    if _platform_uid(contact) is not None:
+        raise MemberExists("a member owns this contact")
+    forget_contact(contact_id, actor, now)
+    return True
+
+
 def list_campaigns() -> list[Campaign]:
     return get_runtime().store.list_campaigns()
 
@@ -582,6 +604,7 @@ def contact_view(contact_id: str, now: datetime) -> ContactView | None:
         contact_id=contact_id,
         channels=contact.channels,
         has_member=_platform_uid(contact) is not None,
+        member_uid=_platform_uid(contact),
         reasons=reasons,
         audit=audit,
     )
