@@ -173,6 +173,10 @@ class InMemoryRunStore:
         return runs[0] if runs else None
 
 
+# How long the record of a counted upgrade is kept (contracts section 4; the privacy notice).
+UPGRADE_KEPT_FOR = timedelta(days=730)
+
+
 class PromotionStore(Protocol):
     def list(self) -> list[Promotion]: ...
 
@@ -180,16 +184,17 @@ class PromotionStore(Protocol):
         """Write each promotion by id. An id that exists keeps its stored counts."""
         ...
 
-    def count_once(self, promotion_id: str, contact_id: str) -> bool:
+    def count_once(self, promotion_id: str, contact_id: str, now: datetime) -> bool:
         """Atomic. The first time only for this pair: adds one to
-        `counts["upgrades_in_window"]` and returns True; afterwards False and nothing changes."""
+        `counts["upgrades_in_window"]`, records the pair with `expires_at`
+        `now + UPGRADE_KEPT_FOR` and returns True; afterwards False and nothing changes."""
         ...
 
 
 class InMemoryPromotionStore:
     def __init__(self) -> None:
         self._promotions: dict[str, Promotion] = {}
-        self._counted: set[tuple[str, str]] = set()
+        self._counted: dict[tuple[str, str], datetime] = {}  # pair -> expires_at
         self._lock = threading.Lock()
 
     def list(self) -> list[Promotion]:
@@ -203,12 +208,17 @@ class InMemoryPromotionStore:
                 counts = dict(held.counts) if held is not None else dict(p.counts)
                 self._promotions[p.id] = p.model_copy(update={"counts": counts})
 
-    def count_once(self, promotion_id: str, contact_id: str) -> bool:
+    def upgrade_expiry(self, promotion_id: str, contact_id: str) -> datetime | None:
+        """The `expires_at` of the pair's record, or None when it was never counted."""
+        with self._lock:
+            return self._counted.get((promotion_id, contact_id))
+
+    def count_once(self, promotion_id: str, contact_id: str, now: datetime) -> bool:
         with self._lock:  # the check and the count are one step
             held = self._promotions.get(promotion_id)
             if held is None or (promotion_id, contact_id) in self._counted:
                 return False
-            self._counted.add((promotion_id, contact_id))
+            self._counted[(promotion_id, contact_id)] = now + UPGRADE_KEPT_FOR
             counts = {**held.counts}
             counts["upgrades_in_window"] = counts.get("upgrades_in_window", 0) + 1
             self._promotions[promotion_id] = held.model_copy(update={"counts": counts})

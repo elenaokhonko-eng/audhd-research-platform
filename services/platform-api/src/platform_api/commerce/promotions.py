@@ -135,7 +135,7 @@ def count_upgrades(
                 continue
             if _paid_before(record.contact_id, p.starts_at, existing):
                 continue
-            if not rt.promotions.count_once(p.id, record.contact_id):
+            if not rt.promotions.count_once(p.id, record.contact_id, now):
                 continue
             counted += 1
             try:

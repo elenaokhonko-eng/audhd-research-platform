@@ -6,10 +6,11 @@ import pytest
 
 from platform_api.commerce import public as commerce
 from platform_api.commerce.models import Promotion
-from platform_api.commerce.ports import InMemoryStripeReader
+from platform_api.commerce.ports import InMemoryPromotionStore, InMemoryStripeReader
+from platform_api.entitlements import public as ent_api
 from platform_api.entitlements.models import LaunchConfig
 from tests.commerce.test_mapping import sub
-from tests.fixtures.people import T0
+from tests.fixtures.people import EMAIL, T0
 
 START, END = T0 + timedelta(days=6), T0 + timedelta(days=11)
 
@@ -134,7 +135,7 @@ def test_the_public_route_is_cacheable_for_a_minute(open_shop, owner_client):
 def test_a_failure_while_counting_leaves_the_reconcile_completed(
     open_shop, ent, caplog, monkeypatch
 ):
-    def broken(promotion_id, contact_id):
+    def broken(promotion_id, contact_id, now):
         raise RuntimeError("the store is down")
 
     monkeypatch.setattr(open_shop.promotions, "count_once", broken)
@@ -157,8 +158,6 @@ def test_a_failure_while_counting_leaves_the_reconcile_completed(
 
 
 def test_a_subscription_that_moves_to_another_address_is_not_counted_again(open_shop):
-    from tests.fixtures.people import EMAIL
-
     inside = START + timedelta(days=1)
     open_shop.stripe = InMemoryStripeReader([sub("cy", start_date=inside)])
     commerce.stripe_reconcile(False, "schedule", inside + timedelta(hours=1))
@@ -288,3 +287,30 @@ def test_the_cache_ends_with_the_offer(open_shop, owner_client, monkeypatch):
     monkeypatch.setattr(clock, "utcnow", lambda: END - timedelta(seconds=20))
     r = owner_client.get("/v1/public/promotions/active")
     assert r.headers["cache-control"] == "public, max-age=20" and len(r.json()["promotions"]) == 1
+
+
+# An upgrade record expires 730 days after it is written.
+
+
+def test_an_upgrade_record_expires_after_730_days():
+    store = InMemoryPromotionStore()
+    store.put_all([promo()])
+    assert store.count_once("offer-1", "c-1", T0) is True
+    assert store.upgrade_expiry("offer-1", "c-1") == T0 + timedelta(days=730)
+
+
+def test_counting_twice_keeps_the_first_expiry():
+    store = InMemoryPromotionStore()
+    store.put_all([promo()])
+    assert store.count_once("offer-1", "c-1", T0) is True
+    assert store.count_once("offer-1", "c-1", T0 + timedelta(days=1)) is False
+    assert store.upgrade_expiry("offer-1", "c-1") == T0 + timedelta(days=730)
+
+
+def test_a_counted_upgrade_expires_730_days_after_the_run(open_shop):
+    inside = START + timedelta(days=1)
+    now = inside + timedelta(hours=1)
+    open_shop.stripe = InMemoryStripeReader([sub("cy", start_date=inside)])
+    commerce.stripe_reconcile(False, "schedule", now)
+    contact_id = ent_api.contact_id_for(EMAIL["cy"])
+    assert open_shop.promotions.upgrade_expiry("offer-1", contact_id) == now + timedelta(days=730)

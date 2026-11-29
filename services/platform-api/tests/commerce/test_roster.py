@@ -1,6 +1,8 @@
 import logging
 from datetime import timedelta
 
+import pytest
+
 from platform_api.commerce import public as commerce
 from platform_api.commerce.ports import InMemoryRosterInbox, InMemoryStripeReader, RosterObject
 from platform_api.entitlements import public as ent_api
@@ -300,3 +302,91 @@ def test_an_address_in_other_case_is_still_the_reader_stripe_holds(com, ent):
     run = commerce.roster_import(False, T0 + timedelta(hours=1))
     assert run.counts["already_in_stripe"] == 1
     assert ent.store.entitlements_by_source("substack_roster") == []
+
+
+# An ended row (paid until no later than the export) writes no contact.
+
+ENDED = "2026-01-01T00:00:00.000Z"  # before the export's time, T0
+
+
+def spy_on_upserts(monkeypatch):
+    """The addresses `upsert_contact` is called with from here on; the call still happens."""
+    calls = []
+    real = ent_api.upsert_contact
+
+    def spy(email, channels):
+        calls.append(email)
+        return real(email, channels)
+
+    monkeypatch.setattr(ent_api, "upsert_contact", spy)
+    return calls
+
+
+def test_an_ended_row_writes_no_contact(com, ent, monkeypatch):
+    ready(com, f"{EMAIL['di']},Comp,,,{ENDED}")
+    calls = spy_on_upserts(monkeypatch)
+    run = commerce.roster_import(False, T0 + timedelta(hours=1))
+    assert calls == []
+    assert (run.state, run.counts["expired_rows"], run.counts["expired_rows_with_record"]) == (
+        "completed",
+        1,
+        0,
+    )
+    assert [run.counts[k] for k in ("created", "updated", "ended", "moved")] == [0, 0, 0, 0]
+    assert ent.store.get_contact(ent_api.contact_id_for(EMAIL["di"])) is None
+    assert ent.store.entitlements_by_source("substack_roster") == []
+
+
+def test_an_ended_row_leaves_a_held_contact_untouched(com, ent, monkeypatch):
+    ready(com, DI)
+    commerce.roster_import(False, T0 + timedelta(hours=1))
+    contact_id = ent_api.contact_id_for(EMAIL["di"])
+    contact = ent.store.get_contact(contact_id)
+    records = ent.store.entitlements_by_source("substack_roster")
+    com.inbox = InMemoryRosterInbox(
+        RosterObject(
+            name="e2.csv",
+            data=export(f"{EMAIL['di']},Comp,,,{ENDED}"),
+            updated_at=T0 + timedelta(hours=2),
+        )
+    )
+    calls = spy_on_upserts(monkeypatch)
+    run = commerce.roster_import(False, T0 + timedelta(hours=3))
+    assert calls == []
+    assert (run.counts["expired_rows_with_record"], run.counts["unseen"], run.counts["ended"]) == (
+        1,
+        1,
+        0,
+    )
+    assert ent.store.get_contact(contact_id) == contact  # `last_seen_in_roster` too
+    assert ent.store.entitlements_by_source("substack_roster") == records
+
+
+@pytest.mark.parametrize(
+    ("row", "counted_as"),
+    [
+        (f"{EMAIL['ed']},Paid,$5 a year,,{ENDED}", "card_payer_rows"),
+        (f"{EMAIL['gus']},Comp,,,{ENDED}", "already_in_stripe"),
+        (f"{EMAIL['di']},Comp,,,2026-11-20T00:00:00.000Z", "expired_rows"),  # the export's moment
+    ],
+    ids=["card_payer", "held_by_stripe", "ends_as_exported"],
+)
+def test_an_ended_row_of_any_kind_writes_no_contact(com, monkeypatch, row, counted_as):
+    ready(com, row)
+    calls = spy_on_upserts(monkeypatch)
+    run = commerce.roster_import(False, T0 + timedelta(hours=1))
+    assert calls == []
+    # the branches keep their order: a card payer or a reader Stripe holds is counted as before
+    assert (run.state, run.counts[counted_as]) == ("completed", 1)
+    assert run.counts["expired_rows"] == (1 if counted_as == "expired_rows" else 0)
+
+
+def test_a_live_row_still_writes_its_contact(com, ent):
+    later = "2026-11-20T00:30:00.000Z"  # after the export's time, before the import's
+    ready(com, f"{EMAIL['di']},Comp,,,{later}", f"{EMAIL['ed']},Comp,,,")
+    now = T0 + timedelta(hours=1)
+    run = commerce.roster_import(False, now)
+    for name in ("di", "ed"):
+        substack = ent.store.get_contact(ent_api.contact_id_for(EMAIL[name])).channels["substack"]
+        assert (substack["type"], substack["last_seen_in_roster"]) == ("comp", now.isoformat())
+    assert (run.counts["writing_contacts"], run.counts["expired_rows"]) == (1, 0)
