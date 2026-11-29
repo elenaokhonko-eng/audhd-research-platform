@@ -7,7 +7,7 @@ variables {
 run "records_with_a_lifetime_expire_by_themselves" {
   command = plan
   assert {
-    condition     = toset(keys(google_firestore_field.expires)) == toset(["downloads", "support_requests", "audit_log", "rate_limits"])
+    condition     = toset(keys(google_firestore_field.expires)) == toset(["downloads", "support_requests", "audit_log", "rate_limits", "promotion_upgrades"])
     error_message = "Exactly these collections have a time-to-live policy; the privacy notice names their lifetimes."
   }
   assert {
