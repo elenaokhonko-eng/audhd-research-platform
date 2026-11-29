@@ -16,7 +16,7 @@ tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 allowed_commands=(
   "runs show" "campaign apply" "promo apply" "launch set" "launch report"
   "contact show" "grant create" "grant revoke" "support list" "library publish"
-  "member delete" "member deletions"
+  "member delete" "member deletions" "member request-deletion" "contact forget"
 )
 
 problems=()
