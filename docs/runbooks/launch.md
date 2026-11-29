@@ -377,7 +377,7 @@ platform-cli launch set --join-open true
 
 Sign in on `https://audhdneurobiology.org` with your own two addresses, one that pays on Substack and one that does not. Check what each sees: the paid one the paid workspace and the reasons on the Account page, the free one the free workspace and the upgrade route. If anything is wrong, close the layer again at once (`platform-cli launch set --join-open false`) and report what you saw.
 
-If you do not want to keep the two test members, ask for deletion from each account's Account page, then remove them. **A deletion cannot be undone**: check the uid before you press Enter.
+If you do not want to keep the two test members, ask for deletion from each account's Account page, then remove them (the [operations runbook](operations.md) has the commands for a request made by email). **A deletion cannot be undone**: check the uid before you press Enter.
 
 ```bash
 platform-cli member deletions

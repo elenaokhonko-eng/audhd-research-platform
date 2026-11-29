@@ -134,9 +134,42 @@ gcloud secrets versions disable <old version number> --secret stripe-read-key --
 
 ## Delete a member's account on request
 
-The command arrives with the Core lane's task card C8 and is not available yet. When it is merged: a member asks for deletion from their Account page; you list the waiting requests and delete each one. It removes the member record, the contact record and the entitlements, and writes one audit entry under the coded id. **It cannot be undone**: the member is gone from the service at once, and the database's own recovery copies (prod keeps point-in-time recovery) expire after 7 days and are no way back. Check the uid against `member deletions` before you press Enter.
+The privacy notice promises removal within 30 days of a request. Look at the waiting list at least once a week:
 
 ```bash
 platform-cli member deletions
+```
+
+**A member pressed "Delete my account".** They are on the list already. Delete each one:
+
+```bash
 platform-cli member delete --uid <uid>
 ```
+
+**A member asked by email.** Find their uid, record the request, then delete. `contact show` prints `member_uid` when the address belongs to a member:
+
+```bash
+read -r -p "Address: " addr
+printf '%s\n' "$addr" | platform-cli contact show --email-stdin
+unset addr
+platform-cli member request-deletion --uid <uid>
+platform-cli member delete --uid <uid>
+```
+
+**The address never became a member** (`contact show` prints no `member_uid`). Forget the contact:
+
+```bash
+read -r -p "Address: " addr
+printf '%s\n' "$addr" | platform-cli contact forget --email-stdin
+unset addr
+```
+
+It prints `forgotten` or `no such contact`. If it answers that a member owns the contact, use the two member commands above.
+
+What to know before you press Enter:
+
+- `member delete` removes the sign-in account, the member record, the contacts that member owns with their entitlements, and their support requests. **It cannot be undone**: the member is gone from the service at once, and the database's own recovery copies (prod keeps point-in-time recovery) expire after 7 days and are no way back. Check the uid against `member deletions` first.
+- **A reader who still pays through Substack is found again** by the next reconcile or roster import, as a contact with no member. The privacy notice says so. To remove that too, the reader cancels on Substack; then run `contact forget` for the address.
+- **If `member delete` answers 503**, the sign-in provider could not be reached. Nothing is half-done that a second run does not finish: run it again.
+- **Do not run `member delete` while a reconcile is running.** Check `platform-cli runs show --limit 1` first, and pause the schedule if a run is due.
+- Each command writes to the audit log under your account. No entry holds an address.
